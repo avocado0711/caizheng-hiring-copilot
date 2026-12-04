@@ -1,5 +1,7 @@
 # 才证 招聘决策台
 
+[![Node checks](https://github.com/avocado0711/caizheng-hiring-copilot/actions/workflows/check.yml/badge.svg)](https://github.com/avocado0711/caizheng-hiring-copilot/actions/workflows/check.yml)
+
 一个本地优先、模型可替换的多 Agent 招聘研究工作台，支持岗位评价、简历筛选、公开信息 RAG、经历证据卡和面试追问。
 
 它不会把录用决定交给大模型。系统先由 HR 锁定岗位评价卡，再逐份生成带原文行号的证据卡，最后用确定性规则完成计分和排序。
@@ -8,8 +10,8 @@
 
 - 岗位评价卡：岗位描述、评价项、证据关键词、权重、硬性条件
 - 从 JD 生成评价项建议，保存前可人工修改
-- 可选 LLM 驱动四个职责独立的筛选 Agent
-- 评价卡 Agent、结构化 Agent、证据匹配 Agent、证据审计 Agent 和摘要 Agent 分工执行
+- 六个可独立运行、独立重试和独立回退的 Agent
+- 版本化共享黑板、依赖图调度、并行分支和故障隔离
 - 本地公开信息知识库与中文 BM25 检索
 - 公司、团队、学校、论文和专利实体抽取
 - 带来源引用的经历含金量证据卡
@@ -28,7 +30,13 @@
 - 浏览器内 AI 电话初筛：基于证据缺口提问、语音转写、文字兜底和通话报告
 - 对话摘要 Agent：从候选人回答生成摘要和岗位信号，通话证据经原文核验后修正综合分
 - CSV 导出
-- 数据只保存在本机
+- 业务数据默认保存在本机，外部模型和手机接听通道均为可选项
+
+## 环境要求
+
+- Node.js 20 或更高版本。根项目只使用 Node 内置模块，无需安装第三方 Node 运行时依赖；仍建议运行一次 `npm.cmd ci` 以校验锁文件。
+- 可选 Python 3.12，用于本地向量检索、RapidOCR 和模型复现。安装命令为 `py -3.12 -m pip install -r ml/requirements.txt`。
+- Windows OCR 和 `npm.cmd run package:submission` 面向 Windows 10/11；不安装 Python 时，应用会回退到关键词检索和可用的本地 OCR 能力。
 
 ## 启动
 
@@ -74,7 +82,7 @@ npm.cmd start
 
 `npm.cmd run demo:reset` 与 `demo:seed` 等价。
 
-页面左下角状态卡内也提供低干扰的“重置演示数据”按钮。它会清空全部候选人、恢复 6 个标准岗位和知识库，并重新播放首次访问时的 4 秒品牌开场动画与新手引导；原 `data/state.json` 会先备份到 `data/backups/`。命令行 `npm.cmd run demo:seed` 仍会生成包含 4 位标准候选人的完整路演数据。
+页面左下角状态卡内也提供低干扰的“重置演示数据”按钮。它会清空全部候选人、恢复 6 个标准岗位和知识库，并重新播放首次访问时的 4 秒品牌开场动画与新手引导；原 `data/state.json` 会先备份到 `data/backups/`。命令行 `npm.cmd run demo:seed` 仍会生成包含 4 位标准候选人的完整演示数据。
 
 ## 使用流程
 
@@ -98,7 +106,16 @@ npm.cmd start
 
 ## Agent 架构
 
-LLM 只是底层能力接口。四个筛选 Agent 分别存放在 `agents/` 下的独立目录中，通过统一的 `completeJson()` 接口调用兼容模型；评价卡生成是独立工作流，不属于候选人筛选流水线。
+六个 Agent 都注册到同一个运行时，但不是把一条 Prompt 流水线改名为 Agent。每个 Agent 拥有独立的目标、依赖声明、工具白名单、超时、重试次数和回退策略，只能读取声明的依赖产物，并把自己的结果写入版本化黑板。调度器按依赖图启动所有就绪 Agent，独立分支并行执行；单个 Agent 失败只阻塞依赖它的下游分支。
+
+| Agent | 独立目标 | 依赖产物 | 工具 |
+| --- | --- | --- | --- |
+| 岗位评价卡 Agent | 从 JD 与知识库生成可审核的评价卡 | 无 | 知识检索、LLM JSON |
+| 简历结构化 Agent | 提取可核验的简历事实 | 无 | 简历脱敏、LLM JSON |
+| 岗位证据匹配 Agent | 把评价项映射到逐字原文并修复无效引用 | `criteria`、`profile` | 评价项标准化、脱敏、LLM JSON、证据核验 |
+| 证据审计 Agent | 检查硬门槛、低置信度、遗漏和字段冲突 | `criteria`、`profile`、`evidence` | 确定性审计 |
+| 候选人摘要 Agent | 只基于已审计证据生成摘要 | `criteria`、`profile`、`evidence`、`audit` | LLM JSON |
+| 对话摘要 Agent | 从通话回答提取并核验岗位信号 | `criteria`、`interview` | 评价项标准化、脱敏、LLM JSON、回答核验 |
 
 1. **评价卡 Agent**：从 JD 生成岗位相关评价项，HR 确认后锁定。
 2. **简历结构化 Agent**：提取职位、年限、学历、工作时间、地点和技能。
@@ -107,17 +124,34 @@ LLM 只是底层能力接口。四个筛选 Agent 分别存放在 `agents/` 下�
 5. **候选人摘要 Agent**：只能使用已审计证据生成摘要，不参与评分或排序。
 6. **对话摘要 Agent**：从通话回答生成摘要和逐项岗位信号，输出经回答原文核验后才参与综合评分。
 
+运行时提供以下独立能力：
+
+- `AgentBlackboard` 保存带版本号、写入者和修订号的黑板事件；Agent 拿到的是依赖产物副本，避免共享可变状态。
+- 每个 Agent 提供 `selectInput()` 最小输入视图，运行时不会把完整候选人对象传给所有 Agent。
+- `criteria` 使用统一的版本化产物结构，无论来自岗位评价卡 Agent 还是已锁定岗位，下游都读取相同 JSON 契约。
+- 调度器先执行无依赖的评价卡和简历结构化 Agent；评价卡就绪后，证据匹配与通话摘要可以并行。
+- 每个 Agent 自行执行工具调用、输出校验和局部修复；运行时再负责超时、重试和最终回退。
+- 任何 Agent 进入 `fallback` 都会把候选人状态标为 `partial`，前端明确显示降级 Agent，不会误报为完整完成。
+- LLM 只自动重试网络错误、超时、非法 JSON、429 和 5xx；400/401/403 等不可恢复错误立即停止。
+- 同一候选人的分析使用互斥锁，重复分析请求返回 `409`，避免并发调用和结果互相覆盖。
+- `GET /api/agents` 返回六个 Agent 的依赖与工具声明，`POST /api/agents/:id/run` 可单独运行任一 Agent。
+- `POST /api/agents/run` 可按指定 Agent 集合和种子产物运行完整依赖图，返回黑板、版本号和执行轨迹。
+
 计分、硬性闸门、排序和导出由确定性代码完成。模型或供应商变化不会改变这些业务规则。
 
 Agent 与知识能力目录结构：
 
 ```text
 agents/
+  岗位评价卡Agent/
   简历结构化Agent/
   岗位证据匹配Agent/
   证据审计Agent/
   候选人摘要Agent/
   对话摘要Agent/
+  runtime.js
+  tool-registry.js
+  registry.js
   orchestrator.js
 knowledge/
   demo/
@@ -199,7 +233,7 @@ npm.cmd run knowledge:build-resumes -- --source "D:\26572\简历筛选"
 - 训练报告：`ml/TRAINING_REPORT.md`
 - 复现说明：`ml/README.md`
 
-提交目录只保留约 1 MB 的最终 LoRA adapter，不包含 BGE-M3 底座和中间 checkpoint。首次使用请安装 `ml/requirements.txt`，或通过 `HIREPROOF_BASE_MODEL` 指向本地底座。应用会自动探测项目 `.venv`、用户目录下的 Python 3.x 和系统 Python；仍无法发现时，在 `.env` 中用 `HIREPROOF_PYTHON` 指向 `python.exe` 的完整路径。`npm.cmd run preflight` 会显示实际使用的解释器并检查向量依赖。
+提交目录只保留约 1 MB 的最终 LoRA adapter，不包含 BGE-M3 底座和中间 checkpoint。首次使用请安装 `ml/requirements.txt`，或通过 `HIREPROOF_BASE_MODEL` 指向本地底座。依赖清单限制在已验证的 Python、Transformers 和 Sentence Transformers 大版本范围内，并显式包含 BGE-M3 所需的 `sentencepiece`。应用会自动探测项目 `.venv`、用户目录下的 Python 3.x 和系统 Python；仍无法发现时，在 `.env` 中用 `HIREPROOF_PYTHON` 指向 `python.exe` 的完整路径。`npm.cmd run preflight` 会显示实际使用的解释器并检查向量依赖。
 
 正式索引使用 50% 基础 BGE-M3 与 50% LoRA 向量融合。最终检索使用 BM25 + Dense + RRF Top 30，并将 Reranker 作为权重 1.0 的辅助排序信号。
 
@@ -228,7 +262,7 @@ BM25 + LoRA 向量 + RRF
 
 启用模型 Agent 后，简历文字会发送到 `LLM_BASE_URL` 指向的服务。发送前会去除姓名、邮箱、电话、证件号，以及年龄、性别、婚育、民族、籍贯、住址等保护字段；发送内容仍属于招聘个人信息，应按企业数据政策评估是否允许使用外部 API。将 `HIREPROOF_AI_ENABLED=false` 可完全关闭外部分析并只使用本地关键词基线。
 
-- 服务只监听 `127.0.0.1`；未启用模型 Agent 时简历不会发送到外部网络。
+- 服务默认只监听 `127.0.0.1`。启用模型 Agent 会产生到 `LLM_BASE_URL` 的外部请求；启用手机接听会建立 Cloudflare 临时 HTTPS 隧道，并可能使用浏览器语音识别服务。
 - 上传单文件限制为 15 MB，前端按 45 MB 自动拆批，服务端单次请求简历总量限制为 60 MB。
 - 真实招聘材料应限定访问人员，并设置明确的数据保留期限。
 - 不要将年龄、性别、婚育、籍贯、照片等与岗位无关的信息加入评价项。
@@ -240,7 +274,7 @@ BM25 + LoRA 向量 + RRF
 npm.cmd run package:submission
 ```
 
-脚本会排除 `.env`、`.env.*`、`data/`、备份、缓存和运行目录，并在压缩前再次检查暂存内容。生成的 ZIP 位于 `dist/`。
+脚本会排除 `.env`、`.env.*`、`data/`、`projects/`、Python 缓存、日志和运行目录，并在压缩前再次检查暂存内容。生成的 ZIP 位于 `dist/`。
 
 ## 测试
 
@@ -248,7 +282,7 @@ npm.cmd run package:submission
 node --test
 ```
 
-测试覆盖关键词清洗、未提及与硬性缺口、权重排序、人工覆盖、简历字段提取、DOCX/PDF/CID 字体文本提取、四 Agent 执行链、通话摘要引用核验与评分修正、AI 脱敏，以及完整 HTTP 创建岗位、导入、审核和 CSV 导出流程。
+测试覆盖关键词清洗、未提及与硬性缺口、权重排序、人工覆盖、简历字段提取、DOCX/PDF/CID 字体文本提取、六 Agent 依赖图、并行分支、失败隔离、最小输入视图、不可重试错误、部分降级状态、重复分析互斥、单 Agent 独立运行、通话摘要引用核验与评分修正、AI 脱敏，以及完整 HTTP 创建岗位、导入、审核和 CSV 导出流程。
 
 招聘筛选工程评估：
 
@@ -268,4 +302,8 @@ npm.cmd run eval:ocr
 
 ## 后续扩展
 
-当前版本将模型调用限制在受控 Agent 内，并按固定 JSON 结构校验输出。每条简历证据和通话证据都必须分别在简历原文或候选人回答中逐字定位后才会参与评分；等级证据可以来自简历或通话，但计分、硬性闸门、排名和导出仍由确定性代码完成。
+当前版本将模型调用限制在六个受控 Agent 内，并按固定 JSON 结构校验输出。每条简历证据和通话证据都必须分别在简历原文或候选人回答中逐字定位后才会参与评分；等级证据可以来自简历或通话，但计分、硬性闸门、排名和导出仍由确定性代码完成。
+
+## 许可证
+
+项目以 [MIT License](LICENSE) 发布。
