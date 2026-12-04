@@ -1,5 +1,7 @@
 # 才证 招聘决策台
 
+[![Node checks](https://github.com/avocado0711/caizheng-hiring-copilot/actions/workflows/check.yml/badge.svg)](https://github.com/avocado0711/caizheng-hiring-copilot/actions/workflows/check.yml)
+
 一个本地优先、模型可替换的多 Agent 招聘研究工作台，支持岗位评价、简历筛选、公开信息 RAG、经历证据卡和面试追问。
 
 它不会把录用决定交给大模型。系统先由 HR 锁定岗位评价卡，再逐份生成带原文行号的证据卡，最后用确定性规则完成计分和排序。
@@ -28,7 +30,13 @@
 - 浏览器内 AI 电话初筛：基于证据缺口提问、语音转写、文字兜底和通话报告
 - 对话摘要 Agent：从候选人回答生成摘要和岗位信号，通话证据经原文核验后修正综合分
 - CSV 导出
-- 数据只保存在本机
+- 业务数据默认保存在本机，外部模型和手机接听通道均为可选项
+
+## 环境要求
+
+- Node.js 20 或更高版本。根项目只使用 Node 内置模块，无需安装第三方 Node 运行时依赖；仍建议运行一次 `npm.cmd ci` 以校验锁文件。
+- 可选 Python 3.12，用于本地向量检索、RapidOCR 和模型复现。安装命令为 `py -3.12 -m pip install -r ml/requirements.txt`。
+- Windows OCR 和 `npm.cmd run package:submission` 面向 Windows 10/11；不安装 Python 时，应用会回退到关键词检索和可用的本地 OCR 能力。
 
 ## 启动
 
@@ -74,7 +82,7 @@ npm.cmd start
 
 `npm.cmd run demo:reset` 与 `demo:seed` 等价。
 
-页面左下角状态卡内也提供低干扰的“重置演示数据”按钮。它会清空全部候选人、恢复 6 个标准岗位和知识库，并重新播放首次访问时的 4 秒品牌开场动画与新手引导；原 `data/state.json` 会先备份到 `data/backups/`。命令行 `npm.cmd run demo:seed` 仍会生成包含 4 位标准候选人的完整路演数据。
+页面左下角状态卡内也提供低干扰的“重置演示数据”按钮。它会清空全部候选人、恢复 6 个标准岗位和知识库，并重新播放首次访问时的 4 秒品牌开场动画与新手引导；原 `data/state.json` 会先备份到 `data/backups/`。命令行 `npm.cmd run demo:seed` 仍会生成包含 4 位标准候选人的完整演示数据。
 
 ## 使用流程
 
@@ -225,7 +233,7 @@ npm.cmd run knowledge:build-resumes -- --source "D:\26572\简历筛选"
 - 训练报告：`ml/TRAINING_REPORT.md`
 - 复现说明：`ml/README.md`
 
-提交目录只保留约 1 MB 的最终 LoRA adapter，不包含 BGE-M3 底座和中间 checkpoint。首次使用请安装 `ml/requirements.txt`，或通过 `HIREPROOF_BASE_MODEL` 指向本地底座。应用会自动探测项目 `.venv`、用户目录下的 Python 3.x 和系统 Python；仍无法发现时，在 `.env` 中用 `HIREPROOF_PYTHON` 指向 `python.exe` 的完整路径。`npm.cmd run preflight` 会显示实际使用的解释器并检查向量依赖。
+提交目录只保留约 1 MB 的最终 LoRA adapter，不包含 BGE-M3 底座和中间 checkpoint。首次使用请安装 `ml/requirements.txt`，或通过 `HIREPROOF_BASE_MODEL` 指向本地底座。依赖清单限制在已验证的 Python、Transformers 和 Sentence Transformers 大版本范围内，并显式包含 BGE-M3 所需的 `sentencepiece`。应用会自动探测项目 `.venv`、用户目录下的 Python 3.x 和系统 Python；仍无法发现时，在 `.env` 中用 `HIREPROOF_PYTHON` 指向 `python.exe` 的完整路径。`npm.cmd run preflight` 会显示实际使用的解释器并检查向量依赖。
 
 正式索引使用 50% 基础 BGE-M3 与 50% LoRA 向量融合。最终检索使用 BM25 + Dense + RRF Top 30，并将 Reranker 作为权重 1.0 的辅助排序信号。
 
@@ -254,7 +262,7 @@ BM25 + LoRA 向量 + RRF
 
 启用模型 Agent 后，简历文字会发送到 `LLM_BASE_URL` 指向的服务。发送前会去除姓名、邮箱、电话、证件号，以及年龄、性别、婚育、民族、籍贯、住址等保护字段；发送内容仍属于招聘个人信息，应按企业数据政策评估是否允许使用外部 API。将 `HIREPROOF_AI_ENABLED=false` 可完全关闭外部分析并只使用本地关键词基线。
 
-- 服务只监听 `127.0.0.1`；未启用模型 Agent 时简历不会发送到外部网络。
+- 服务默认只监听 `127.0.0.1`。启用模型 Agent 会产生到 `LLM_BASE_URL` 的外部请求；启用手机接听会建立 Cloudflare 临时 HTTPS 隧道，并可能使用浏览器语音识别服务。
 - 上传单文件限制为 15 MB，前端按 45 MB 自动拆批，服务端单次请求简历总量限制为 60 MB。
 - 真实招聘材料应限定访问人员，并设置明确的数据保留期限。
 - 不要将年龄、性别、婚育、籍贯、照片等与岗位无关的信息加入评价项。
@@ -266,7 +274,7 @@ BM25 + LoRA 向量 + RRF
 npm.cmd run package:submission
 ```
 
-脚本会排除 `.env`、`.env.*`、`data/`、备份、缓存和运行目录，并在压缩前再次检查暂存内容。生成的 ZIP 位于 `dist/`。
+脚本会排除 `.env`、`.env.*`、`data/`、`projects/`、Python 缓存、日志和运行目录，并在压缩前再次检查暂存内容。生成的 ZIP 位于 `dist/`。
 
 ## 测试
 
@@ -295,3 +303,7 @@ npm.cmd run eval:ocr
 ## 后续扩展
 
 当前版本将模型调用限制在六个受控 Agent 内，并按固定 JSON 结构校验输出。每条简历证据和通话证据都必须分别在简历原文或候选人回答中逐字定位后才会参与评分；等级证据可以来自简历或通话，但计分、硬性闸门、排名和导出仍由确定性代码完成。
+
+## 许可证
+
+项目以 [MIT License](LICENSE) 发布。

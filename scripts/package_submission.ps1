@@ -25,10 +25,16 @@ $rootExcluded = @(
   "data",
   "dist",
   "node_modules",
+  "projects",
   ".DS_Store"
 )
-$excludedDirectories = @("__pycache__")
-$excludedFilePatterns = @("*.pyc", "*.log")
+$excludedDirectories = @(
+  "__pycache__",
+  ".mypy_cache",
+  ".pytest_cache",
+  ".ruff_cache"
+)
+$excludedFilePatterns = @("*.pyc", "*.log", "*.tmp", "*.temp")
 $excludedNamePatterns = @(".tmp-*", ".edge-*", ".ui-*")
 
 function Test-ExcludedEntry {

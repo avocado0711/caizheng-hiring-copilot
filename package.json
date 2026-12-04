@@ -2,7 +2,12 @@
   "name": "talent-proof-hiring-copilot",
   "version": "0.1.0",
   "private": true,
+  "license": "MIT",
   "description": "Local-first resume evidence review and deterministic ranking workbench.",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/avocado0711/caizheng-hiring-copilot.git"
+  },
   "main": "server.js",
   "scripts": {
     "start": "node server.js",

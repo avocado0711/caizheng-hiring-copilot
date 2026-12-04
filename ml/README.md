@@ -19,6 +19,8 @@
 py -3.12 -m pip install -r ml/requirements.txt
 ```
 
+依赖清单包含已测试版本范围和 BGE-M3 所需的 `sentencepiece`。当前工作流在 Python 3.12、`transformers` 4.x、`sentence-transformers` 3.x 和 `peft` 0.x 组合下验证；升级这些大版本前应重新运行 `npm.cmd run preflight` 与向量检索评估。
+
 提交包只保留最终 LoRA adapter。底座模型 `BAAI/bge-m3` 和可选 Reranker 由运行环境缓存或通过 `HIREPROOF_BASE_MODEL`、`HIREPROOF_RERANKER_MODEL` 指定。无 GPU 时推理服务会自动使用 CPU。
 
 ## Reproduce
