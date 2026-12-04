@@ -10,9 +10,11 @@ const { URL } = require("node:url");
 const {
   AGENT_PIPELINE_VERSION,
   createAgentTrace,
+  listAgentDefinitions,
+  runAgentGraph,
   runScreeningAgents,
+  runStandaloneAgent,
 } = require("./agents/orchestrator");
-const interviewSummaryAgent = require("./agents/对话摘要Agent/对话摘要Agent");
 const { loadEnvFile } = require("./lib/env");
 const { createLlmClientFromEnv } = require("./lib/llm");
 const { resolvePythonRuntime } = require("./lib/python");
@@ -28,7 +30,6 @@ const {
   suggestCriteria: suggestCriteriaFallback,
   LEVEL_META,
 } = require("./lib/screening");
-const { verifyInterviewAnalysis } = require("./lib/interview-analysis");
 const {
   extractResumeFile,
   identityKeys,
@@ -209,6 +210,7 @@ let activeLlm = null;
 let activeVectorIndex = null;
 let activeVectorServiceUrl = null;
 let demoResetInProgress = false;
+const activeCandidateAnalyses = new Set();
 
 function jobCandidatesForStore(job) {
   return activeStore ? activeStore.jobCandidates(job.id) : [];
@@ -345,7 +347,7 @@ function normalizeStoredAiStatuses(store) {
     const job = store.getJob(candidate.jobId);
     if (!job) continue;
     if (refreshStoredCandidateKnowledge(candidate, job)) changed = true;
-    if (!candidate.aiAnalysis || !["complete", "error"].includes(candidate.aiStatus)) continue;
+    if (!candidate.aiAnalysis || !["complete", "partial", "error"].includes(candidate.aiStatus)) continue;
     if (
       candidate.aiAnalysis.pipelineVersion !== AGENT_PIPELINE_VERSION
       || candidate.aiAnalysis.criteriaSignature !== criteriaSignature(job.criteria)
@@ -596,7 +598,7 @@ function updateJob(job, input, store) {
     job.criteria = criteria;
     if (previousSignature !== criteriaSignature(criteria)) {
       for (const candidate of store.jobCandidates(job.id)) {
-        if (candidate.aiAnalysis && ["complete", "error"].includes(candidate.aiStatus)) {
+        if (candidate.aiAnalysis && ["complete", "partial", "error"].includes(candidate.aiStatus)) {
           candidate.aiStatus = "stale";
           appendCandidateAudit(candidate, {
             actor: "system",
@@ -746,17 +748,25 @@ async function importCandidates(job, input, store, llmClient = null) {
 async function enrichCandidate(jobId, criteria, candidateId, store, llmClient) {
   const candidate = store.getCandidate(jobId, candidateId);
   if (!candidate) return;
-  candidate.aiStatus = "processing";
-  candidate.aiError = "";
-  candidate.agentStage = "queued";
-  candidate.agentTrace = createAgentTrace();
-  appendCandidateAudit(candidate, {
-    actor: "agent-system",
-    action: "ai_analysis_started",
-    summary: "开始执行结构化、证据匹配、审计与摘要流水线",
-  });
-  candidate.updatedAt = new Date().toISOString();
-  store.save();
+  const analysisKey = `${jobId}:${candidateId}`;
+  if (activeCandidateAnalyses.has(analysisKey)) return;
+  activeCandidateAnalyses.add(analysisKey);
+  try {
+    candidate.aiStatus = "processing";
+    candidate.aiError = "";
+    candidate.agentStage = "queued";
+    candidate.agentTrace = createAgentTrace();
+    appendCandidateAudit(candidate, {
+      actor: "agent-system",
+      action: "ai_analysis_started",
+      summary: "开始执行六 Agent 协作分析",
+    });
+    candidate.updatedAt = new Date().toISOString();
+    store.save();
+  } catch (error) {
+    activeCandidateAnalyses.delete(analysisKey);
+    throw error;
+  }
   try {
     const result = await runScreeningAgents({
       llmClient,
@@ -786,15 +796,26 @@ async function enrichCandidate(jobId, criteria, candidateId, store, llmClient) {
       generatedAt: new Date().toISOString(),
       usage: result.usage,
       agentTrace: result.trace,
+      agentStatuses: result.statuses,
+      degraded: Boolean(result.degraded),
+      degradedAgents: result.degradedAgents || [],
+      blackboardRevision: result.blackboard?.revision || 0,
       pipelineVersion: AGENT_PIPELINE_VERSION,
     };
     candidate.agentTrace = result.trace;
     candidate.agentStage = "completed";
     const currentJob = store.getJob(jobId);
-    candidate.aiStatus = currentJob && criteriaSignature(currentJob.criteria) === criteriaSignature(criteria)
-      ? "complete"
-      : "stale";
-    candidate.aiError = "";
+    const criteriaCurrent = currentJob
+      && criteriaSignature(currentJob.criteria) === criteriaSignature(criteria);
+    candidate.aiStatus = !criteriaCurrent
+      ? "stale"
+      : (result.degraded ? "partial" : "complete");
+    candidate.aiError = result.degraded
+      ? (result.degradedAgents || [])
+        .map((agent) => `${agent.name}：${agent.status}${agent.error ? `（${agent.error}）` : ""}`)
+        .join("；")
+        .slice(0, 500)
+      : "";
     if (!candidate.profile.title && result.profile.currentTitle) {
       candidate.profile.title = result.profile.currentTitle;
     }
@@ -817,6 +838,7 @@ async function enrichCandidate(jobId, criteria, candidateId, store, llmClient) {
         verifiedCount: result.audit?.verifiedCount || 0,
         rejectedCount: result.audit?.rejectedCount || 0,
         usage: result.usage || null,
+        degradedAgents: result.degradedAgents || [],
       },
     });
     candidate.intelligence = await buildCandidateIntelligence({
@@ -842,6 +864,7 @@ async function enrichCandidate(jobId, criteria, candidateId, store, llmClient) {
     const warning = "模型 Agent 执行失败，当前结果已回退到关键词基线";
     if (!candidate.warnings.includes(warning)) candidate.warnings.push(warning);
   } finally {
+    activeCandidateAnalyses.delete(analysisKey);
     candidate.updatedAt = new Date().toISOString();
     store.save();
   }
@@ -1155,6 +1178,7 @@ function fallbackInterviewAnalysis({
   summary,
   criteria,
   error = "",
+  agentTrace = [],
 }) {
   return {
     interviewId,
@@ -1168,6 +1192,7 @@ function fallbackInterviewAnalysis({
     analyzedAt: new Date().toISOString(),
     error: cleanText(error || "").slice(0, 300),
     usage: null,
+    agentTrace,
   };
 }
 
@@ -1190,27 +1215,47 @@ async function analyzeInterviewTranscript({
     });
   }
   try {
-    const result = await interviewSummaryAgent.run({
+    const result = await runStandaloneAgent({
+      agentId: "interview-summary",
       llmClient,
-      candidate,
-      criteria: job.criteria,
-      questions,
-      answers: substantive,
+      input: {
+        candidate,
+        interview: {
+          questions,
+          answers: substantive,
+          ruleSummary: report.summary,
+        },
+      },
+      artifacts: {
+        criteria: {
+          schemaVersion: 1,
+          source: "locked-job-card",
+          criteria: normalizeCriteria(job.criteria),
+        },
+        interview: {
+          questions,
+          answers: substantive,
+          ruleSummary: report.summary,
+        },
+      },
     });
-    const verified = verifyInterviewAnalysis(result.data, substantive, job.criteria);
-    if (!verified.summary) throw new Error("对话摘要 Agent 未返回可用摘要");
+    if (!result.artifact?.summary) {
+      throw new Error(result.trace[0]?.error || "对话摘要 Agent 未返回可用摘要");
+    }
+    const source = result.status === "completed" ? "llm" : "rules";
     return {
       interviewId,
-      source: "llm",
-      model: result.model || llmClient.model,
-      summary: verified.summary,
-      criteria: verified.criteria,
+      source,
+      model: result.artifact.model || (source === "llm" ? llmClient.model : null),
+      summary: result.artifact.summary,
+      criteria: result.artifact.criteria || [],
       criteriaSignature: criteriaSignature(job.criteria),
-      verifiedCount: verified.verifiedCount,
-      rejectedCount: verified.rejectedCount,
+      verifiedCount: result.artifact.verifiedCount || 0,
+      rejectedCount: result.artifact.rejectedCount || 0,
       analyzedAt: new Date().toISOString(),
-      error: "",
-      usage: result.usage || null,
+      error: result.status === "completed" ? "" : String(result.trace[0]?.error || "").slice(0, 300),
+      usage: result.artifact.usage || null,
+      agentTrace: result.trace,
     };
   } catch (error) {
     return fallbackInterviewAnalysis({
@@ -1218,6 +1263,7 @@ async function analyzeInterviewTranscript({
       summary: report.summary,
       criteria: job.criteria,
       error: `对话摘要 Agent 失败，已使用规则摘要：${error.message}`,
+      agentTrace: error.trace || [],
     });
   }
 }
@@ -1497,6 +1543,41 @@ async function handleApi(request, response, url) {
     jsonResponse(response, 200, publicState());
     return true;
   }
+  if (request.method === "GET" && url.pathname === "/api/agents") {
+    jsonResponse(response, 200, {
+      agents: listAgentDefinitions(),
+      llmConfigured: Boolean(activeLlm?.configured),
+    });
+    return true;
+  }
+  if (request.method === "POST" && url.pathname === "/api/agents/run") {
+    const input = await readJson(request);
+    const result = await runAgentGraph({
+      llmClient: activeLlm,
+      knowledgeDocuments: activeStore.state.knowledgeDocuments,
+      input: input.input || {},
+      artifacts: input.artifacts || {},
+      agentIds: Array.isArray(input.agentIds) ? input.agentIds : null,
+    });
+    jsonResponse(response, 200, {
+      trace: result.trace,
+      statuses: result.statuses,
+      blackboard: result.blackboard,
+    });
+    return true;
+  }
+  if (request.method === "POST" && parts[0] === "api" && parts[1] === "agents" && parts[2] && parts[3] === "run" && parts.length === 4) {
+    const input = await readJson(request);
+    const result = await runStandaloneAgent({
+      agentId: parts[2],
+      llmClient: activeLlm,
+      knowledgeDocuments: activeStore.state.knowledgeDocuments,
+      input: input.input || {},
+      artifacts: input.artifacts || {},
+    });
+    jsonResponse(response, 200, result);
+    return true;
+  }
   if (request.method === "POST" && url.pathname === "/api/call-sessions") {
     const input = await readJson(request);
     if (phoneTunnelPromise) await phoneTunnelPromise.catch(() => "");
@@ -1722,7 +1803,7 @@ async function handleApi(request, response, url) {
       return true;
     }
     const candidates = activeStore.jobCandidates(job.id).filter(
-      (candidate) => ["stale", "error"].includes(candidate.aiStatus),
+      (candidate) => ["stale", "partial", "error"].includes(candidate.aiStatus),
     );
     if (!candidates.length) {
       jsonResponse(response, 200, { queued: 0 });
@@ -1889,6 +1970,13 @@ async function handleApi(request, response, url) {
     if (request.method === "POST" && parts[5] === "analyze" && parts.length === 6) {
       if (!activeLlm?.configured) {
         jsonResponse(response, 503, { error: "LLM 未配置" });
+        return true;
+      }
+      if (
+        activeCandidateAnalyses.has(`${job.id}:${candidate.id}`)
+        || ["pending", "processing"].includes(candidate.aiStatus)
+      ) {
+        jsonResponse(response, 409, { error: "该候选人正在分析中" });
         return true;
       }
       candidate.aiStatus = "pending";

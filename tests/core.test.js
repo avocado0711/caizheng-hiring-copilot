@@ -2,6 +2,7 @@
 
 const assert = require("node:assert/strict");
 const fs = require("node:fs");
+const http = require("node:http");
 const os = require("node:os");
 const path = require("node:path");
 const test = require("node:test");
@@ -32,6 +33,9 @@ const {
 const { assessExperience } = require("../knowledge/value-assessment");
 const { fallbackQuestions } = require("../knowledge/interview-questions");
 const { resolvePythonRuntime } = require("../lib/python");
+const { AgentRuntime } = require("../agents/runtime");
+const { runAgentGraph, runStandaloneAgent } = require("../agents/orchestrator");
+const { LlmClient } = require("../lib/llm");
 const { buildCsv, startServer } = require("../server");
 
 const CRITERIA = [
@@ -53,6 +57,297 @@ const CRITERIA = [
 
 test("cleans and deduplicates repeated keywords", () => {
   assert.deepEqual(splitKeywords("Python， FastAPI, python； SQL"), ["Python", "FastAPI", "SQL"]);
+});
+
+test("agent runtime schedules independent branches in parallel", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const delayTool = async () => {
+    active += 1;
+    maxActive = Math.max(maxActive, active);
+    await new Promise((resolve) => setTimeout(resolve, 30));
+    active -= 1;
+    return { ok: true };
+  };
+  const makeAgent = (id, dependencies, produces) => ({
+    metadata: {
+      id,
+      name: id,
+      role: id,
+      dependencies,
+      produces,
+      tools: ["delay"],
+      maxAttempts: 1,
+    },
+    run: async ({ callTool }) => {
+      await callTool("delay");
+      return { artifact: { id } };
+    },
+  });
+  const runtime = new AgentRuntime({
+    agents: [
+      makeAgent("a", [], "artifact-a"),
+      makeAgent("b", [], "artifact-b"),
+      makeAgent("c", ["artifact-a"], "artifact-c"),
+    ],
+    tools: { delay: delayTool },
+  });
+  const result = await runtime.runGraph({
+    agentIds: ["a", "b", "c"],
+  });
+  assert.ok(maxActive >= 2);
+  assert.deepEqual(result.statuses, {
+    a: "completed",
+    b: "completed",
+    c: "completed",
+  });
+  assert.equal(result.artifact("artifact-c").id, "c");
+});
+
+test("agent failure only blocks its own downstream branch", async () => {
+  const runtime = new AgentRuntime({
+    agents: [
+      {
+        metadata: {
+          id: "fail",
+          name: "fail",
+          dependencies: [],
+          produces: "failed-artifact",
+          tools: ["fail"],
+        },
+        run: async ({ callTool }) => {
+          await callTool("fail");
+          return { artifact: { unexpected: true } };
+        },
+      },
+      {
+        metadata: {
+          id: "blocked",
+          name: "blocked",
+          dependencies: ["failed-artifact"],
+          produces: "blocked-artifact",
+          tools: [],
+        },
+        run: async () => ({ artifact: { unreachable: true } }),
+      },
+      {
+        metadata: {
+          id: "independent",
+          name: "independent",
+          dependencies: [],
+          produces: "independent-artifact",
+          tools: ["ok"],
+        },
+        run: async ({ callTool }) => ({ artifact: await callTool("ok") }),
+      },
+    ],
+    tools: {
+      fail: async () => {
+        throw new Error("expected failure");
+      },
+      ok: async () => ({ ok: true }),
+    },
+  });
+  const result = await runtime.runGraph({
+    agentIds: ["fail", "blocked", "independent"],
+  });
+  assert.equal(result.statuses.fail, "failed");
+  assert.equal(result.statuses.blocked, "blocked");
+  assert.equal(result.statuses.independent, "completed");
+  assert.deepEqual(result.artifact("independent-artifact"), { ok: true });
+});
+
+test("agent runtime stops retrying non-retryable failures", async () => {
+  const runtime = new AgentRuntime({
+    agents: [{
+      metadata: {
+        id: "non-retryable",
+        name: "non-retryable",
+        dependencies: [],
+        produces: "result",
+        tools: [],
+        maxAttempts: 3,
+      },
+      run: async () => {
+        const error = new Error("invalid credentials");
+        error.retryable = false;
+        throw error;
+      },
+    }],
+  });
+  const result = await runtime.runGraph({ agentIds: ["non-retryable"] });
+  assert.equal(result.statuses["non-retryable"], "failed");
+  assert.equal(result.trace[0].attempts, 1);
+});
+
+test("agent runtime passes only the agent-specific input view", async () => {
+  let received = null;
+  const runtime = new AgentRuntime({
+    agents: [{
+      metadata: {
+        id: "scoped",
+        name: "scoped",
+        dependencies: [],
+        produces: "scoped-result",
+        tools: [],
+      },
+      selectInput: (input) => ({ visible: input.visible }),
+      run: async ({ input }) => {
+        received = input;
+        return { artifact: { ok: true } };
+      },
+    }],
+  });
+  await runtime.runGraph({
+    input: { visible: "allowed", secret: "must-not-leak" },
+    agentIds: ["scoped"],
+  });
+  assert.deepEqual(received, { visible: "allowed" });
+});
+
+test("LLM client retries transient failures but not credential errors", async (context) => {
+  let status = 401;
+  let requests = 0;
+  const server = http.createServer((request, response) => {
+    requests += 1;
+    response.writeHead(status, { "Content-Type": "application/json" });
+    response.end(JSON.stringify({ error: `status ${status}` }));
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  context.after(() => new Promise((resolve) => server.close(resolve)));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}/v1`;
+  const request = {
+    system: "test",
+    user: "test",
+  };
+
+  const credentialClient = new LlmClient({
+    apiKey: "test-key",
+    baseUrl,
+    model: "test-model",
+    maxAttempts: 3,
+  });
+  await assert.rejects(credentialClient.completeJson(request), /401/);
+  assert.equal(requests, 1);
+
+  status = 500;
+  requests = 0;
+  const transientClient = new LlmClient({
+    apiKey: "test-key",
+    baseUrl,
+    model: "test-model",
+    maxAttempts: 3,
+  });
+  await assert.rejects(transientClient.completeJson(request), /500/);
+  assert.equal(requests, 3);
+});
+
+test("audit agent can run independently from seeded blackboard artifacts", async () => {
+  const result = await runStandaloneAgent({
+    agentId: "audit",
+    input: {
+      candidate: {
+        profile: { email: "candidate@example.com", yearsExperience: 6 },
+      },
+    },
+    artifacts: {
+      criteria: {
+        schemaVersion: 1,
+        source: "test",
+        criteria: CRITERIA,
+      },
+      profile: { profile: { yearsExperience: 6 } },
+      evidence: {
+        criteria: CRITERIA.map((criterion) => ({
+          criterionId: criterion.id,
+          level: "strong",
+          confidence: 0.9,
+          evidence: [{ quote: "Python", line: 1 }],
+          verification: "verified",
+        })),
+      },
+    },
+  });
+  assert.equal(result.status, "completed");
+  assert.equal(result.artifact.status, "pass");
+  assert.equal(result.trace[0].toolCalls[0].name, "evidence.audit");
+});
+
+test("summary agent skips when no verified job evidence exists", async () => {
+  const result = await runStandaloneAgent({
+    agentId: "summary",
+    input: {
+      candidate: {
+        fileName: "resume.txt",
+        profile: { name: "测试候选人" },
+      },
+    },
+    artifacts: {
+      criteria: { schemaVersion: 1, source: "test", criteria: CRITERIA },
+      profile: { profile: { currentTitle: "工程师" } },
+      evidence: { criteria: [] },
+      audit: { status: "attention", issues: [] },
+    },
+  });
+  assert.equal(result.status, "skipped");
+});
+
+test("job card and resume structure agents execute as parallel independent branches", async () => {
+  let active = 0;
+  let maxActive = 0;
+  const fakeLlm = {
+    configured: true,
+    model: "parallel-test-model",
+    completeJson: async ({ system }) => {
+      active += 1;
+      maxActive = Math.max(maxActive, active);
+      await new Promise((resolve) => setTimeout(resolve, 20));
+      active -= 1;
+      if (system.includes("招聘岗位评价卡生成器")) {
+        return {
+          model: "parallel-test-model",
+          usage: { total_tokens: 6 },
+          data: {
+            criteria: [
+              { name: "Python", keywords: ["Python"], weight: 50, required: true },
+              { name: "RAG", keywords: ["RAG"], weight: 30, required: false },
+              { name: "交付", keywords: ["上线"], weight: 20, required: false },
+            ],
+          },
+        };
+      }
+      return {
+        model: "parallel-test-model",
+        usage: { total_tokens: 3 },
+        data: {
+          profile: { currentTitle: "后端工程师", yearsExperience: 5 },
+          workHistory: [],
+          notes: [],
+        },
+      };
+    },
+  };
+  const result = await runAgentGraph({
+    llmClient: fakeLlm,
+    input: {
+      description: "负责 Python、RAG 和项目交付",
+      candidate: {
+        fileName: "resume.txt",
+        text: "后端工程师，5 年工作经验，使用 Python 开发 RAG 服务并完成上线。",
+      },
+      deterministicProfile: { title: "后端工程师", yearsExperience: 5 },
+    },
+    agentIds: ["job-card", "structure"],
+  });
+  assert.ok(maxActive >= 2);
+  assert.deepEqual(result.statuses, {
+    "job-card": "completed",
+    structure: "completed",
+  });
+  assert.equal(result.artifact("criteria").schemaVersion, 1);
+  assert.equal(result.artifact("criteria").criteria.length, 3);
+  assert.equal(result.artifact("profile").profile.currentTitle, "后端工程师");
 });
 
 test("protected hiring attributes are rejected from scorecard criteria", () => {
@@ -624,6 +919,14 @@ test("HTTP API supports create, import, ranking, review and CSV export", async (
 
   let response = await fetch(`${app.url}/api/health`);
   assert.equal(response.status, 200);
+
+  response = await fetch(`${app.url}/api/agents`);
+  assert.equal(response.status, 200);
+  const agentCatalog = await response.json();
+  assert.deepEqual(
+    agentCatalog.agents.map((agent) => agent.id),
+    ["job-card", "structure", "evidence", "audit", "summary", "interview-summary"],
+  );
 
   response = await fetch(`${app.url}/api/state`);
   const seededState = await response.json();
@@ -1276,13 +1579,15 @@ test("background AI enrichment improves matching only after validation", async (
   assert.deepEqual(
     detail.candidate.aiAnalysis.agentTrace.map((item) => [item.id, item.status]),
     [
+      ["job-card", "skipped"],
       ["structure", "completed"],
       ["evidence", "completed"],
       ["audit", "completed"],
       ["summary", "completed"],
+      ["interview-summary", "skipped"],
     ],
   );
-  assert.equal(detail.candidate.aiAnalysis.pipelineVersion, 2);
+  assert.equal(detail.candidate.aiAnalysis.pipelineVersion, 3);
 
   const scoreBeforeInterview = detail.candidate.evaluation.score;
   const interviewAnswer = "我负责项目上线并让核心指标提升 40%";
@@ -1336,4 +1641,72 @@ test("background AI enrichment improves matching only after validation", async (
   assert.equal(staleState.candidates[0].aiStatus, "stale");
   assert.equal(staleState.candidates[0].summary.source, "keyword");
   assert.equal(staleState.candidates[0].evaluation.interviewInfluence.applied, false);
+});
+
+test("agent fallback is exposed as partial and duplicate analysis is rejected", async (context) => {
+  const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "hireproof-partial-test-"));
+  const failingLlm = {
+    configured: true,
+    model: "failing-model",
+    getInfo: () => ({ configured: true, model: "failing-model" }),
+    completeJson: async () => {
+      await new Promise((resolve) => setTimeout(resolve, 80));
+      const error = new Error("invalid credentials");
+      error.retryable = false;
+      throw error;
+    },
+  };
+  const app = await startServer({ port: 0, dataDir: tempDir, llmClient: failingLlm });
+  context.after(async () => {
+    await app.close();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  let response = await fetch(`${app.url}/api/jobs`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "失败回退测试", criteria: CRITERIA }),
+  });
+  const job = (await response.json()).job;
+  response = await fetch(`${app.url}/api/jobs/${job.id}/candidates/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      files: [{
+        name: "fallback.txt",
+        data: Buffer.from("测试候选人\nPython 工程师\n5 年经验\n负责上线").toString("base64"),
+      }],
+    }),
+  });
+  assert.equal(response.status, 200);
+  const importedCandidate = (await response.json()).imported[0];
+
+  response = await fetch(
+    `${app.url}/api/jobs/${job.id}/candidates/${importedCandidate.id}/analyze`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: "{}",
+    },
+  );
+  assert.equal(response.status, 409);
+
+  let candidate;
+  for (let attempt = 0; attempt < 80; attempt += 1) {
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    const state = await fetch(`${app.url}/api/state`).then((item) => item.json());
+    candidate = state.candidates.find((item) => item.id === importedCandidate.id);
+    if (candidate?.aiStatus === "partial") break;
+  }
+  assert.equal(candidate.aiStatus, "partial");
+  assert.equal(candidate.summary.source, "keyword");
+  assert.ok(candidate.aiError.includes("证据匹配 Agent"));
+  const detail = await fetch(`${app.url}/api/jobs/${job.id}/candidates/${candidate.id}`)
+    .then((item) => item.json());
+  assert.equal(detail.candidate.aiStatus, "partial");
+  assert.ok(detail.candidate.aiAnalysis.degraded);
+  assert.equal(
+    detail.candidate.aiAnalysis.agentStatuses.evidence,
+    "fallback",
+  );
 });
