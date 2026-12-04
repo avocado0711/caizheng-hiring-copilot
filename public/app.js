@@ -38,9 +38,11 @@ const STATUS_LABELS = {
 const AGENT_STATUS_LABELS = {
   queued: "排队",
   running: "执行中",
+  retrying: "重试中",
   completed: "完成",
   fallback: "已回退",
   failed: "失败",
+  blocked: "依赖阻塞",
   skipped: "跳过",
 };
 
@@ -97,7 +99,7 @@ const TOUR_STEPS = [
     view: "review",
     selector: "#help-button",
     title: "随时重新了解",
-    copy: "再次点击右上角问号即可播放这次引导。模型 Agent 只负责结构化、匹配、审计和摘要，最终录用判断始终由 HR 完成。",
+    copy: "再次点击右上角问号即可播放这次引导。六个独立 Agent 通过黑板书交换产物，最终录用判断始终由 HR 完成。",
   },
 ];
 
@@ -585,8 +587,8 @@ function renderAiStatus() {
   const ai = state.data?.ai;
   if (ai?.configured) {
     chip.classList.remove("is-offline");
-    chip.textContent = "AI · 4-Agent";
-    chip.title = "模型 4-Agent 流水线：结构化、证据匹配、证据审计、摘要";
+    chip.textContent = "AI · 6-Agent";
+    chip.title = "六个独立 Agent 通过依赖图与版本化黑板协作";
   } else {
     chip.classList.add("is-offline");
     chip.textContent = "规则基线";
@@ -1341,7 +1343,7 @@ function renderImportLog(result) {
     ...(result.ai?.enabled ? [`
       <div class="import-row">
         <span class="ok">AI</span>
-        <span>4-Agent 分析流水线</span>
+        <span>6-Agent 协作分析</span>
         <span>${result.ai.queued ? `${result.ai.queued} 份排队中` : "已启用"}</span>
       </div>
     `] : []),
@@ -1564,7 +1566,7 @@ function renderReviewPage() {
   $("#metric-shortlist").textContent = String(shortlist);
   $("#metric-attention").textContent = String(attention);
   const reanalyzeCount = candidates.filter(
-    (candidate) => candidate.aiStatus === "stale" || candidate.aiStatus === "error",
+      (candidate) => ["stale", "partial", "error"].includes(candidate.aiStatus),
   ).length;
   const reanalyzeButton = $("#reanalyze-all-button");
   reanalyzeButton.hidden = !state.data?.ai?.configured || reanalyzeCount === 0;
@@ -2255,7 +2257,7 @@ function renderWorkflowGuide() {
     (candidate) => candidate.aiStatus === "pending" || candidate.aiStatus === "processing",
   ).length;
   const aiFailedCount = candidates.filter(
-    (candidate) => candidate.aiStatus === "stale" || candidate.aiStatus === "error",
+    (candidate) => ["stale", "partial", "error"].includes(candidate.aiStatus),
   ).length;
   const title = $("#job-title").value.trim();
   const criterionRows = $$(".criterion-row", $("#criteria-list"));
@@ -2508,11 +2510,12 @@ function gateClass(evaluation) {
 }
 
 function candidateAiBadge(candidate) {
-  if (candidate.aiStatus === "complete") return '<span class="ai-badge">4-Agent 已校验</span>';
+  if (candidate.aiStatus === "complete") return '<span class="ai-badge">6-Agent 已校验</span>';
+  if (candidate.aiStatus === "partial") return '<span class="ai-badge pending">部分 Agent 已降级</span>';
   if (candidate.aiStatus === "stale") return '<span class="ai-badge pending">AI 待重算</span>';
   if (candidate.aiStatus === "error") return '<span class="ai-badge error">AI 回退</span>';
   if (candidate.aiStatus === "pending" || candidate.aiStatus === "processing") {
-    return `<span class="ai-badge pending">${escapeHtml(candidate.agentStage === "queued" ? "Agent 排队" : "4-Agent 运行中")}</span>`;
+    return `<span class="ai-badge pending">${escapeHtml(candidate.agentStage === "queued" ? "Agent 排队" : "6-Agent 运行中")}</span>`;
   }
   return "";
 }
@@ -2527,7 +2530,7 @@ function candidateExtractionBadge(candidate) {
 }
 
 function candidateRetryButton(candidate) {
-  if (!["stale", "error"].includes(candidate.aiStatus) || !state.data?.ai?.configured) return "";
+  if (!["stale", "partial", "error"].includes(candidate.aiStatus) || !state.data?.ai?.configured) return "";
   return `
     <button
       type="button"
@@ -2948,9 +2951,15 @@ function renderCandidateDrawer(candidate) {
   const aiStatus = candidate.aiStatus || "disabled";
   const agentTrace = candidate.aiAnalysis?.agentTrace || candidate.agentTrace || [];
   const aiPanel = aiStatus === "processing" || aiStatus === "pending"
-    ? `<div class="ai-analysis-panel"><strong>4-Agent 流水线正在执行</strong><br>当前分数仍使用关键词基线，全部 Agent 完成后会自动刷新并重新计算。</div>`
+    ? `<div class="ai-analysis-panel"><strong>6-Agent 协作图正在执行</strong><br>当前分数仍使用关键词基线，独立分支完成后会自动刷新并重新计算。</div>`
     : aiStatus === "complete"
-      ? `<div class="ai-analysis-panel"><strong>4-Agent 证据审计已完成</strong><br>结构化、匹配、审计和摘要分别执行；只有能在简历中逐字定位的引用才会参与评分。</div>`
+      ? `<div class="ai-analysis-panel"><strong>6-Agent 协作已完成</strong><br>每个 Agent 独立读取依赖产物并写入黑板；只有通过原文核验的证据才会参与评分。</div>`
+      : aiStatus === "partial"
+        ? `<div class="ai-analysis-panel error"><strong>部分 Agent 已降级</strong><br>${escapeHtml(
+          (candidate.aiAnalysis?.degradedAgents || [])
+            .map((agent) => `${agent.name}：${agent.status}`)
+            .join("；") || candidate.aiError || "部分 Agent 使用了回退结果",
+        )}</div>`
       : aiStatus === "stale"
         ? `<div class="ai-analysis-panel"><strong>评价卡已变化，旧 AI 证据已停用</strong><br>当前分数已回退到关键词基线。点击下方按钮按最新标准重新分析。</div>`
       : aiStatus === "error"
@@ -2979,9 +2988,17 @@ function renderCandidateDrawer(candidate) {
             <span class="agent-index">${String(index + 1).padStart(2, "0")}</span>
             <div>
               <strong>${escapeHtml(agent.name)}</strong>
-              <small>${escapeHtml(agent.status === "running" ? agent.role : agent.error || agent.role)}</small>
+              <small>${escapeHtml(
+                agent.status === "running"
+                  ? agent.goal || agent.role
+                  : agent.error || [
+                    agent.role,
+                    agent.dependencies?.length ? `依赖 ${agent.dependencies.join("、")}` : "独立启动",
+                    agent.tools?.length ? `${agent.tools.length} 个工具` : "",
+                  ].filter(Boolean).join(" · "),
+              )}</small>
             </div>
-            <span class="agent-state">${escapeHtml(AGENT_STATUS_LABELS[agent.status] || agent.status)}${agent.durationMs != null ? ` · ${(agent.durationMs / 1000).toFixed(1)}s` : ""}</span>
+            <span class="agent-state">${escapeHtml(AGENT_STATUS_LABELS[agent.status] || agent.status)}${agent.attempts > 1 ? ` · ${agent.attempts} 次` : ""}${agent.durationMs != null ? ` · ${(agent.durationMs / 1000).toFixed(1)}s` : ""}</span>
           </div>
         `).join("")}
       </div>

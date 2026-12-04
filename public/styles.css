@@ -2185,10 +2185,13 @@ td {
 .agent-step.is-running { border-color: rgba(164,101,17,0.2); background: var(--amber-soft); }
 .agent-step.is-completed .agent-state { color: var(--green); }
 .agent-step.is-fallback .agent-state,
-.agent-step.is-running .agent-state { color: var(--amber); }
+.agent-step.is-running .agent-state,
+.agent-step.is-retrying .agent-state { color: var(--amber); }
+.agent-step.is-retrying { border-color: rgba(164,101,17,0.2); background: var(--amber-soft); }
 .agent-step.is-failed { border-color: rgba(194,59,50,0.18); background: var(--red-soft); }
 .agent-step.is-failed .agent-state { color: var(--red); }
-.agent-step.is-skipped { opacity: 0.62; }
+.agent-step.is-skipped,
+.agent-step.is-blocked { opacity: 0.62; }
 
 .evidence-item {
   padding: 16px;
